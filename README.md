@@ -1,21 +1,43 @@
-## Financial Intelligence Copilot
+# Financial Intelligence Copilot
 
 An evidence-grounded financial intelligence platform that combines multi-step web research, document RAG, and natural-language analytics over structured financial data.
 
 The application can automatically route a financial question to one or more specialized capabilities, combine the resulting evidence, and return a traceable answer with web citations, PDF page references, and database provenance.
 
-### Core capabilities
+## Core capabilities
 
 | Workspace | Purpose | Main technologies |
 |---|---|---|
-| **Copilot** | Routes a question to the required capabilities and synthesizes a unified answer | LangGraph, Azure OpenAI, Pydantic |
+| **Copilot** | Routes a question to the required capabilities and synthesizes a unified answer | Python orchestration, Azure OpenAI, Pydantic |
 | **Research** | Searches external sources, screens candidate documents, extracts evidence, and produces cited answers | LangGraph, Tavily, Azure OpenAI |
 | **Documents** | Uploads and indexes financial PDFs, retrieves relevant passages, and generates page-cited answers | Azure AI Search, PostgreSQL document registry, Azure OpenAI embeddings, PyPDF |
 | **Data** | Converts natural-language questions into validated read-only SQL and returns structured financial facts | PostgreSQL, SQLAlchemy, SQLGlot, Azure OpenAI |
 
 Each specialized workspace remains independently accessible. The unified Copilot is used when a question requires automatic routing or evidence from multiple sources.
 
-### Example
+## Demo
+
+![Research workspace showing an answer, a cited claim, source evidence and a trace ID](docs/assets/research-demo.png)
+
+The screenshot shows the application running in **deterministic Research demo
+mode**. It uses fictional Company A evidence and exercises the local API and
+Research workflow without calling external model or search services.
+
+To reproduce it after installing the local dependencies:
+
+```bash
+./start.sh demo
+```
+
+Open `http://127.0.0.1:5173`, select **Research**, and submit:
+
+> What are the main risks facing Company A?
+
+The result includes an answer, a claim linked to its source, an evidence excerpt,
+a demo-mode warning and a trace ID. The demo configures only Research;
+`./start.sh live` enables the full application with its configured services.
+
+### Unified Copilot example
 
 Question:
 
@@ -29,64 +51,123 @@ The Copilot:
 4. queries the structured financial database;
 5. combines both results into one answer with page-level provenance.
 
-### Architecture
+## Architecture
 
 ```mermaid
 flowchart TB
-    User --> UI[React + Vite]
+    User[Browser user] --> UI[React + Vite]
     UI --> API[FastAPI]
+    API --> Orchestrator[Python Copilot orchestrator]
+    Orchestrator --> Planner[Plan required capabilities]
 
-    API -->|Copilot| Planner
-    API -->|direct| Research
-    API -->|direct| Documents
-    API -->|direct| Data
-
-    Planner -.->|only if needed| Research
-    Planner -.->|only if needed| Documents
-    Planner -.->|only if needed| Data
+    API -->|standalone| Research
+    API -->|standalone| Documents
+    API -->|standalone| Data
+    Planner -.->|when selected| Research
+    Planner -.->|when selected| Documents
+    Planner -.->|when selected| Data
 
     subgraph capabilities [Specialized capabilities]
         direction LR
-        Research["Research<br/>scope → search → extract"]
-        Documents["Documents<br/>ingest → retrieve → cite"]
-        Data["Data<br/>NL2SQL → validate → query"]
+        Research["Research<br/>LangGraph workflow"]
+        Documents["Document RAG<br/>Hybrid retrieval + page citations"]
+        Data["Data Agent<br/>NL2SQL + read-only execution"]
     end
 
-    Research --> Tavily
-    Documents --> AzureSearch[Azure AI Search]
-    Data --> Postgres[(PostgreSQL)]
+    Research --> Tavily[Tavily Search + Extract]
+    Documents --> AzureSearch["Azure AI Search<br/>Chunks + embeddings"]
+    Documents --> Postgres[(PostgreSQL)]
+    Data --> Postgres
 
-    Research -.-> Synthesis
-    Documents -.-> Synthesis
-    Data -.-> Synthesis
-    Synthesis --> Unified[Unified cited answer]
+    Research -.-> Evidence[Normalize selected outputs and sources]
+    Documents -.-> Evidence
+    Data -.-> Evidence
+    Evidence --> Synthesis[Azure OpenAI synthesis]
+    Synthesis --> Validate[Validate cited source IDs]
+    Validate --> Unified[Answer + sources + warnings + trace ID]
 ```
 
-Solid arrows are the standalone workspace APIs. Dashed arrows are Copilot routing and synthesis: the planner calls only the modules the question needs, then combines their evidence. Traces are sent to LangSmith.
+The API exposes each capability directly as well as through the unified Copilot.
+Dashed arrows show Copilot-selected capabilities and the evidence returned for
+synthesis. The current Python orchestrator invokes selected services sequentially;
+LangGraph manages the Research workflow.
 
-#### Document persistence model
+Azure OpenAI provides planning, module-level generation, synthesis and embeddings.
+PostgreSQL holds structured financial facts and the document registry; Azure AI
+Search holds searchable chunks and vectors. LangSmith records workflow and model
+spans when tracing is enabled. Citation-ID validation checks references against
+the available sources; it does not independently verify every claim's meaning.
+
+### Document persistence model
 
 Document RAG separates durable metadata from searchable content:
 
 ```mermaid
 flowchart LR
     PDF[Uploaded PDF] --> Hash[SHA-256 identity]
-    Hash --> Registry[(PostgreSQL document registry)]
-    PDF --> Extract[Extract and chunk]
+    Hash --> Lookup[Check document registry]
+    Registry[(PostgreSQL document registry)] --> Lookup
+    Lookup -->|Known file| Reuse[Reuse indexed document]
+    Lookup -->|New file| Extract[Extract and chunk]
     Extract --> Embed[Azure OpenAI embeddings]
     Embed --> Search[(Azure AI Search)]
-
-    Question --> Registry
-    Question --> Search
-    Search --> Answer[Page-cited answer]
+    Search -->|After successful indexing| Registry
 ```
+
+The SHA-256 lookup happens before PDF extraction, chunking or embedding. A known
+file reuses its existing metadata and index entries. New document metadata is
+registered only after extraction and indexing succeed.
 
 PostgreSQL stores document identity, ingestion metadata, page counts, chunk
 counts, and warnings. Azure AI Search stores the extracted chunks and vector
-embeddings. The API container remains stateless, so document retrieval and
-deduplication survive container restarts and scale-to-zero events.
+embeddings. With the persistent registry and search index configured, retrieval
+and deduplication survive API container restarts and scale-to-zero events.
 
-### Design principles
+## Evaluation
+
+### Recorded Research baseline
+
+Historical LangSmith experiment: `financial-research-v1-09917b56`.
+The recorded experiment contains three examples: market-risk disclosures,
+financial sensitivity-table interpretation, and a controlled stop when the latest
+annual report cannot be resolved.
+
+| Automated check | Recorded result |
+|---|---|
+| Expected presence or absence of claims | 3/3 passed |
+| Required answer terms | 3/3 passed |
+| Expected source URL or absence of citations | 3/3 passed |
+| Report scope and controlled-stop behavior | 3/3 passed |
+
+These results are a historical development baseline, not a fresh evaluation of
+the current revision. This small regression set checks selected output behaviors;
+it does not establish overall answer accuracy or verify that every claim is
+supported by its cited passage.
+
+See the [dataset definition](scripts/create_research_eval_dataset.py) and
+[Research evaluator](scripts/evaluate_research.py) for the cases and checks.
+
+### Additional evaluation coverage
+
+| Component | Checks | Runner |
+|---|---|---|
+| Copilot planner | Exact selected-module sets for document + data, data-only and research-only questions | [Routing evaluation](scripts/evaluate_copilot_planner.py) |
+| Data Agent | Expected EIB LCR values, refusal for unavailable Microsoft data, and rejection of a DELETE statement | [Data evaluation](scripts/evaluate_data_agent.py) |
+
+These scripts are available for reproduction; their results are not included in
+the Research baseline above. After configuring the required services, run:
+
+```bash
+uv run python scripts/create_research_eval_dataset.py
+uv run python scripts/evaluate_research.py
+uv run python scripts/evaluate_copilot_planner.py
+uv run python scripts/evaluate_data_agent.py
+```
+
+The scripts call the configured model, search or database services. The Research
+runner also records a new experiment in LangSmith.
+
+## Design principles
 
 - **Evidence first** — important claims must be supported by retrieved sources or structured records.
 - **Capability separation** — research, document retrieval, and data analysis remain independently testable.
@@ -95,9 +176,9 @@ deduplication survive container restarts and scale-to-zero events.
 - **Graceful refusal** — the system reports insufficient evidence instead of inventing unsupported answers.
 - **Traceability** — answers expose citations, PDF pages, database provenance, warnings, and trace identifiers.
 
-#### Technology stack
+## Technology stack
 
-##### Backend
+### Backend
 
 - Python 3.12
 - FastAPI
@@ -106,14 +187,14 @@ deduplication survive container restarts and scale-to-zero events.
 - Pydantic
 - SQLAlchemy and SQLGlot
 
-##### AI and retrieval
+### AI and retrieval
 
 - Azure OpenAI
 - Azure AI Search
 - Tavily Search and Extract
 - LangSmith tracing and evaluation
 
-##### Data and frontend
+### Data and frontend
 
 - PostgreSQL
 - Docker Compose
@@ -121,10 +202,10 @@ deduplication survive container restarts and scale-to-zero events.
 - TypeScript
 - Vite
 
-### Deployment
+## Deployment
 
 The application is packaged as a multi-stage Docker image and deployed to Azure
-Container Apps. Azure Container Registry stores immutable, Git-tagged images;
+Container Apps. Azure Container Registry stores images tagged with Git commit identifiers;
 Key Vault and a user-assigned managed identity provide runtime secrets; Log
 Analytics and LangSmith provide platform and LLM observability.
 
@@ -132,9 +213,9 @@ See the [Azure deployment runbook](docs/azure-deployment.md) for the deployment
 topology, release procedure, verification checks, troubleshooting, and rollback
 process.
 
-### Local development
+## Local development
 
-#### Prerequisites
+### Prerequisites
 
 - Python 3.12
 - [uv](https://docs.astral.sh/uv/)
@@ -144,14 +225,14 @@ process.
 - Azure AI Search
 - Tavily API access
 
-#### 1. Install dependencies
+### 1. Install dependencies
 
 ```bash
 uv sync
 npm --prefix frontend install
 ```
 
-#### 2. Configure the environment
+### 2. Configure the environment
 
 Copy the example configuration:
 
@@ -186,7 +267,7 @@ Basic authentication prompt. Every route except `/health` is protected before
 it can invoke an LLM, search provider, or database service. Leave both variables
 empty for unrestricted local development.
 
-#### 3. Start PostgreSQL
+### 3. Start PostgreSQL
 
 ```bash
 docker compose up -d postgres
@@ -195,7 +276,7 @@ docker compose ps
 
 The container exposes PostgreSQL on local port `5433` to avoid conflicts with an existing installation on port `5432`.
 
-#### 4. Initialize and seed the database
+### 4. Initialize and seed the database
 
 ```bash
 uv run python scripts/init_database.py
@@ -216,7 +297,7 @@ database=ficopilot
 user=ficopilot
 ```
 
-#### 5. Start the application
+### 5. Start the application
 
 For the complete application:
 
@@ -236,7 +317,7 @@ Press `Ctrl+C` to stop the API and frontend. PostgreSQL continues running in Doc
 docker compose stop postgres
 ```
 
-#### Runtime modes
+### Runtime modes
 
 | Command | Available capability | External requirements |
 |---|---|---|
@@ -246,7 +327,7 @@ docker compose stop postgres
 
 The `demo` and `live-search` modes configure only the Research service. Use `live` for the complete multi-capability application.
 
-### Verification
+## Verification
 
 Auto-fix lint and formatting locally before pushing:
 
